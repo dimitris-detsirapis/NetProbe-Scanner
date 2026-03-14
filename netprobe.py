@@ -9,6 +9,9 @@ import time
 from datetime import datetime
 from tkinter import messagebox, filedialog
 import webbrowser
+import ipaddress
+import urllib.parse
+import pathlib
 
 # --- CONFIGURATION ---
 ctk.set_appearance_mode("Dark")
@@ -78,7 +81,8 @@ class NetProbeApp(ctk.CTk):
         self.is_scanning = False
         self.stop_event = threading.Event()
         self.scan_start_time = None
-        self.scan_results_data = [] 
+        self.scan_results_data = []
+        self.last_heartbeat = 0
 
         # 1. HEADER
         self.header_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -131,22 +135,27 @@ class NetProbeApp(ctk.CTk):
         self.log("System Ready. Auto-Installer Module Loaded.")
 
     def log(self, message):
-        self.textbox_output.configure(state="normal")
-        self.textbox_output.insert("end", message + "\n")
-        self.textbox_output.configure(state="disabled")
-        self.textbox_output.see("end")
+        def _log():
+            self.textbox_output.configure(state="normal")
+            self.textbox_output.insert("end", message + "\n")
+            self.textbox_output.configure(state="disabled")
+            self.textbox_output.see("end")
+        self.after(0, _log)
 
     def clear_console(self):
-        self.textbox_output.configure(state="normal")
-        self.textbox_output.delete("0.0", "end")
-        self.textbox_output.configure(state="disabled")
+        def _clear():
+            self.textbox_output.configure(state="normal")
+            self.textbox_output.delete("0.0", "end")
+            self.textbox_output.configure(state="disabled")
+        self.after(0, _clear)
         self.log("Console cleared.")
 
     # --- INTELLIGENCE MODULES ---
     def check_cve(self, service_name, version):
         if not version or not service_name: return None
         try:
-            url = f"https://cve.circl.lu/api/search/{service_name}"
+            encoded_service = urllib.parse.quote(service_name)
+            url = f"https://cve.circl.lu/api/search/{encoded_service}"
             response = requests.get(url, timeout=3)
             if response.status_code == 200:
                 data = response.json()
@@ -156,8 +165,13 @@ class NetProbeApp(ctk.CTk):
         return None
 
     def get_geoip_info(self, ip_address):
-        if ip_address.startswith("192.168.") or ip_address.startswith("10.") or ip_address.startswith("127."):
-            return "Local Network (Private IP)"
+        try:
+            ip_obj = ipaddress.ip_address(ip_address)
+            if ip_obj.is_private or ip_obj.is_loopback:
+                return "Local Network (Private IP)"
+        except ValueError:
+            pass
+
         try:
             url = f"http://ip-api.com/json/{ip_address}"
             response = requests.get(url, timeout=3)
@@ -175,6 +189,7 @@ class NetProbeApp(ctk.CTk):
         self.is_scanning = True
         self.stop_event.clear()
         self.scan_start_time = time.time()
+        self.last_heartbeat = 0
         self.scan_results_data = [] 
         
         self.btn_scan.configure(state="disabled")
@@ -185,7 +200,7 @@ class NetProbeApp(ctk.CTk):
         selected_label = self.scan_option.get()
         nmap_args = self.scan_modes[selected_label]
 
-        threading.Thread(target=self.run_nmap_scan, args=(target, selected_label, nmap_args)).start()
+        threading.Thread(target=self.run_nmap_scan, args=(target, selected_label, nmap_args), daemon=True).start()
 
     def stop_scan(self):
         if self.is_scanning:
@@ -200,14 +215,17 @@ class NetProbeApp(ctk.CTk):
             minutes, seconds = divmod(elapsed, 60)
             time_str = f"{minutes}m {seconds:02d}s"
 
-            if elapsed > 0 and elapsed % 10 == 0:
+            if elapsed - self.last_heartbeat >= 10:
                 self.log(f"⏳ Scanning... ({time_str} elapsed)")
+                self.last_heartbeat = elapsed
             self.after(1000, self.update_progress_heartbeat)
 
     def reset_ui(self):
-        self.btn_scan.configure(state="normal")
-        self.btn_stop.configure(state="disabled", fg_color="#7f8c8d")
-        self.is_scanning = False
+        def _reset():
+            self.btn_scan.configure(state="normal")
+            self.btn_stop.configure(state="disabled", fg_color="#7f8c8d")
+            self.is_scanning = False
+        self.after(0, _reset)
 
     def run_nmap_scan(self, target, mode_label, arguments):
         self.log(f"\n{'='*50}")
@@ -266,7 +284,10 @@ class NetProbeApp(ctk.CTk):
                             if 'script' in info:
                                 for script_id, result in info['script'].items():
                                     self.log(f"      💀 {script_id}: {result.strip()}")
-                                    port_entry["cve"] += f" | {script_id} found"
+                                    if port_entry["cve"]:
+                                        port_entry["cve"] += f" | {script_id} found"
+                                    else:
+                                        port_entry["cve"] = f"{script_id} found"
 
                             host_data["ports"].append(port_entry)
 
@@ -356,7 +377,9 @@ class NetProbeApp(ctk.CTk):
         try:
             with open(filename, "w", encoding="utf-8") as f:
                 f.write(html_content)
-            webbrowser.open('file://' + os.path.realpath(filename))
+
+            file_url = pathlib.Path(filename).absolute().as_uri()
+            webbrowser.open(file_url)
             self.log(f"\n[+] HTML Report Generated: {filename}")
         except Exception as e:
             messagebox.showerror("Error", str(e))
